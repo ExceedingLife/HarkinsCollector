@@ -1,25 +1,47 @@
-# Harkins Log Collector
+﻿# Harkins Log Collector
 Write-Host @"
 
- ██╗  ██╗ █████╗ ██████╗ ██╗  ██╗██╗███╗   ██╗███████╗
- ██║  ██║██╔══██╗██╔══██╗██║ ██╔╝██║████╗  ██║██╔════╝
- ███████║███████║██████╔╝█████╔╝ ██║██╔██╗ ██║███████╗
- ██╔══██║██╔══██║██╔══██╗██╔═██╗ ██║██║╚██╗██║╚════██║
- ██║  ██║██║  ██║██║  ██║██║  ██╗██║██║ ╚████║███████║
- ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚══════╝
-                                                        
-  ██████╗ ██████╗ ██╗     ██╗     ███████╗ ██████╗████████╗ ██████╗ ██████╗ 
- ██╔════╝██╔═══██╗██║     ██║     ██╔════╝██╔════╝╚══██╔══╝██╔═══██╗██╔══██╗
- ██║     ██║   ██║██║     ██║     █████╗  ██║        ██║   ██║   ██║██████╔╝
- ██║     ██║   ██║██║     ██║     ██╔══╝  ██║        ██║   ██║   ██║██╔══██╗
- ╚██████╗╚██████╔╝███████╗███████╗███████╗╚██████╗   ██║   ╚██████╔╝██║  ██║
-  ╚═════╝ ╚═════╝ ╚══════╝╚══════╝╚══════╝ ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝
-                                                        
+██╗  ██╗ █████╗ ██████╗ ██╗  ██╗██╗███╗   ██╗███████╗
+██║  ██║██╔══██╗██╔══██╗██║ ██╔╝██║████╗  ██║██╔════╝
+███████║███████║██████╔╝█████╔╝ ██║██╔██╗ ██║███████╗
+██╔══██║██╔══██║██╔══██╗██╔═██╗ ██║██║╚██╗██║╚════██║
+██║  ██║██║  ██║██║  ██║██║  ██╗██║██║ ╚████║███████║
+╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚══════╝
+
+ ██████╗  ██████╗ ██╗     ██╗     ███████╗ ██████╗████████╗ ██████╗ ██████╗ 
+██╔════╝ ██╔═══██╗██║     ██║     ██╔════╝██╔════╝╚══██╔══╝██╔═══██╗██╔══██╗
+██║      ██║   ██║██║     ██║     █████╗  ██║        ██║   ██║   ██║██████╔╝
+██║      ██║   ██║██║     ██║     ██╔══╝  ██║        ██║   ██║   ██║██╔══██╗
+╚██████╗ ╚██████╔╝███████╗███████╗███████╗╚██████╗   ██║   ╚██████╔╝██║  ██║
+ ╚═════╝  ╚═════╝ ╚══════╝╚══════╝╚══════╝ ╚═════╝   ╚═╝    ╚═════╝ ╚═╝  ╚═╝
+
+ 
+===============================================================
+[ HARKINS COLLECTOR v2.3 ]
+[ FORENSIC TRIAGE & INCIDENT RESPONSE TOOL ]
+===============================================================
+
+[ STATUS ] Initializing forensic collection...
+[ USER   ] $env:USERNAME
+[ HOST   ] $env:COMPUTERNAME
+[ TIME   ] $(Get-Date)
+
 "@ -ForegroundColor Cyan
 
 Start-Sleep -Seconds 1
-Write-Host "Initializing Log Collection..." -ForegroundColor Yellow
+Write-Host "[*] Initializing Log Collection..." -ForegroundColor Yellow
 Start-Sleep -Seconds 1
+
+# -------------------------------------------------------
+# Admin check
+# -------------------------------------------------------
+$IsAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator
+)
+
+if (-not $IsAdmin) {
+    Write-Host "[!] Warning: Script is not running elevated. Some artifacts may fail (Firewall, WMI, Security log, Tasks)." -ForegroundColor Yellow
+}
 
 $ComputerName = $env:COMPUTERNAME
 $CurrentDate  = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -205,6 +227,34 @@ function Export-LogSafely {
 }
 
 # -------------------------------------------------------
+# Helper functions
+# -------------------------------------------------------
+function Get-EventDataValue {
+    param($Event, $Name)
+    try {
+        $xml = [xml]$Event.ToXml()
+        return ($xml.Event.EventData.Data | Where-Object { $_.Name -eq $Name }).'#text'
+    } catch {
+        return $null
+    }
+}
+
+function Write-SectionHeader {
+    param($Path, $Title)
+    "=== $Title ===" | Out-File $Path -Append
+}
+
+function Get-FileHashSafe {
+    param($Path)
+    try {
+        if ($Path -and (Test-Path $Path)) {
+            return (Get-FileHash -Path $Path -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        }
+    } catch {}
+    return $null
+}
+
+# -------------------------------------------------------
 # Run log exports
 # -------------------------------------------------------
 $LogFolder = Join-Path $BaseFolder "EventLogs"
@@ -256,7 +306,25 @@ route print > $RoutePath
 # Running processes with full path and hashes
 Write-Host "Exporting Process List..." -ForegroundColor Yellow
 $ProcessPath = Join-Path $BaseFolder "Processes.txt"
-Get-Process | Select-Object Id, Name, Path, Company, CPU, WorkingSet, StartTime | Format-List * > $ProcessPath
+
+Get-Process | ForEach-Object {
+    $path = $null
+    try { $path = $_.Path } catch {}
+
+    [PSCustomObject]@{
+        Id         = $_.Id
+        Name       = $_.Name
+        Path       = $path
+        Company    = $(try { $_.Company } catch {})
+        CPU        = $_.CPU
+        WorkingSet = $_.WorkingSet
+        StartTime  = $(try { $_.StartTime } catch {})
+        SHA256     = Get-FileHashSafe -Path $path
+    }
+} | Format-List * > $ProcessPath
+#Write-Host "Exporting Process List..." -ForegroundColor Yellow
+#$ProcessPath = Join-Path $BaseFolder "Processes.txt"
+#Get-Process | Select-Object Id, Name, Path, Company, CPU, WorkingSet, StartTime | Format-List * > $ProcessPath
 
 # Process to network connection mapping
 Write-Host "Exporting Process-Network Mapping..." -ForegroundColor Yellow
@@ -273,9 +341,25 @@ $ServicesPath = Join-Path $BaseFolder "Services.txt"
 Get-Service | Format-List * > $ServicesPath
 
 # Scheduled tasks
+# Scheduled tasks
 Write-Host "Exporting Scheduled Tasks..." -ForegroundColor Yellow
 $TasksPath = Join-Path $BaseFolder "ScheduledTasks.txt"
-Get-ScheduledTask | Format-List * > $TasksPath
+
+try {
+    Get-ScheduledTask -ErrorAction Stop | Format-List * > $TasksPath
+}
+catch {
+    "Get-ScheduledTask failed: $_" | Out-File $TasksPath
+    "" | Out-File $TasksPath -Append
+
+    "Falling back to schtasks.exe output..." | Out-File $TasksPath -Append
+    "" | Out-File $TasksPath -Append
+
+    schtasks /query /fo LIST /v | Out-File $TasksPath -Append
+}
+#Write-Host "Exporting Scheduled Tasks..." -ForegroundColor Yellow
+#$TasksPath = Join-Path $BaseFolder "ScheduledTasks.txt"
+#Get-ScheduledTask | Format-List * > $TasksPath
 
 # Startup items
 Write-Host "Exporting Startup Items..." -ForegroundColor Yellow
@@ -293,6 +377,128 @@ Get-LocalGroupMember -Group "Administrators" -ErrorAction SilentlyContinue | For
 Write-Host "Exporting Logged On Users..." -ForegroundColor Yellow
 $LoggedOnPath = Join-Path $BaseFolder "LoggedOnUsers.txt"
 query user 2>$null > $LoggedOnPath
+
+# -------------------------------------------------------
+# Advanced forensic artifacts
+# -------------------------------------------------------
+
+# Logon Events (CRITICAL for remote sessions)
+Write-Host "Exporting Logon Events..." -ForegroundColor Yellow
+$LogonPath = Join-Path $BaseFolder "LogonEvents.txt"
+
+Get-WinEvent -FilterHashtable @{
+    LogName='Security'
+    ID=4624,4625,4634,4672,4776
+} -ErrorAction SilentlyContinue |
+ForEach-Object {
+    [PSCustomObject]@{
+        TimeCreated = $_.TimeCreated
+        EventID     = $_.Id
+        User        = Get-EventDataValue $_ "TargetUserName"
+        Domain      = Get-EventDataValue $_ "TargetDomainName"
+        LogonType   = Get-EventDataValue $_ "LogonType"
+        SourceIP    = Get-EventDataValue $_ "IpAddress"
+        Workstation = Get-EventDataValue $_ "WorkstationName"
+    }
+} | Format-List * > $LogonPath
+#Write-Host "Exporting Logon Events..." -ForegroundColor Yellow
+#$LogonPath = Join-Path $BaseFolder "LogonEvents.txt"
+
+#Get-WinEvent -FilterHashtable @{
+#    LogName='Security'
+#    ID=4624,4625,4634,4672,4776
+#} -ErrorAction SilentlyContinue |
+#ForEach-Object {
+#    [PSCustomObject]@{
+#        TimeCreated = $_.TimeCreated
+#        EventID     = $_.Id
+#        User        = Get-EventDataValue $_ "TargetUserName"
+#        Domain      = Get-EventDataValue $_ "TargetDomainName"
+#        LogonType   = Get-EventDataValue $_ "LogonType"
+#        SourceIP    = Get-EventDataValue $_ "IpAddress"
+#        Workstation = Get-EventDataValue $_ "WorkstationName"
+#    }
+#} | Format-List * > $LogonPath
+
+
+# PowerShell History (ATTACKERS LOVE THIS)
+Write-Host "Exporting PowerShell History..." -ForegroundColor Yellow
+$PSHistoryPath = Join-Path $BaseFolder "PowerShellHistory.txt"
+
+Get-ChildItem C:\Users -Directory | ForEach-Object {
+    $file = "$($_.FullName)\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
+    if (Test-Path $file) {
+        Write-SectionHeader $PSHistoryPath $file
+        Get-Content $file >> $PSHistoryPath
+    }
+}
+
+
+# Defender Status (detect tampering)
+Write-Host "Exporting Defender Status..." -ForegroundColor Yellow
+$DefenderPath = Join-Path $BaseFolder "DefenderStatus.txt"
+
+try {
+    Get-MpComputerStatus | Format-List * > $DefenderPath
+    Get-MpPreference | Format-List * >> $DefenderPath
+} catch {
+    "Defender data not available" > $DefenderPath
+}
+
+
+# Recent Executables (execution timeline clue)
+Write-Host "Exporting Recent Executables..." -ForegroundColor Yellow
+$RecentExePath = Join-Path $BaseFolder "RecentExecutables.txt"
+
+Get-ChildItem "C:\Windows\Prefetch" -ErrorAction SilentlyContinue |
+Sort-Object LastWriteTime -Descending |
+Select Name, LastWriteTime, Length |
+Format-List > $RecentExePath
+
+
+# Command History (Run box usage)
+Write-Host "Exporting Command History..." -ForegroundColor Yellow
+$CmdHistoryPath = Join-Path $BaseFolder "CommandHistory.txt"
+
+Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU -ErrorAction SilentlyContinue |
+Format-List * > $CmdHistoryPath
+
+
+# Network Shares (lateral movement clues)
+Write-Host "Exporting Network Shares..." -ForegroundColor Yellow
+$SharesPath = Join-Path $BaseFolder "NetworkShares.txt"
+
+net use > $SharesPath
+try { Get-SmbShare | Format-List * >> $SharesPath } catch {}
+
+
+# Firewall Rules (backdoors/persistence)
+Write-Host "Exporting Firewall Rules..." -ForegroundColor Yellow
+$FirewallPath = Join-Path $BaseFolder "FirewallRules.txt"
+
+try {
+    Get-NetFirewallRule | Format-List * > $FirewallPath
+} catch {
+    "Firewall rules unavailable" > $FirewallPath
+}
+
+
+# WMI Persistence (IMPORTANT stealth persistence)
+Write-Host "Exporting WMI Persistence..." -ForegroundColor Yellow
+$WMIPath = Join-Path $BaseFolder "WMI_Persistence.txt"
+
+Get-WmiObject -Namespace root\subscription -Class __EventFilter -ErrorAction SilentlyContinue | Format-List * > $WMIPath
+Get-WmiObject -Namespace root\subscription -Class CommandLineEventConsumer -ErrorAction SilentlyContinue | Format-List * >> $WMIPath
+Get-WmiObject -Namespace root\subscription -Class FilterToConsumerBinding -ErrorAction SilentlyContinue | Format-List * >> $WMIPath
+
+
+# Service binary paths (persistence detection)
+Write-Host "Exporting Service Details..." -ForegroundColor Yellow
+$SvcDetailPath = Join-Path $BaseFolder "ServiceDetails.txt"
+
+Get-CimInstance Win32_Service |
+Select Name, State, StartMode, PathName |
+Format-List > $SvcDetailPath
 
 # Recently modified files in sensitive locations
 Write-Host "Exporting Recently Modified Files (Temp/AppData)..." -ForegroundColor Yellow
