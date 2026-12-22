@@ -11,10 +11,37 @@
          JumpLists -> JLECmd, LNK -> LECmd, ActivitiesCache -> WxTCmd, RecycleBin -> RBCmd,
          Browser history -> SQLECmd)
       * Live response output as CSV/JSON for machine parsing
+        (incl. BAM/DAM execution history, USB device history, outbound RDP MRU,
+         SSH service state, VSS snapshot inventory, extended persistence keys)
+      * SSH artifacts (ProgramData\ssh, per-user .ssh), remote access tool logs
+        (AnyDesk/TeamViewer/ScreenConnect/RustDesk/Splashtop), WMI repository,
+        PCA execution evidence, RecentFileCache.bcf, UAL (SUM), IIS logs,
+        CryptnetUrlCache, Defender quarantine, startup folders, PS profiles
+      * Optional physical memory image via WinPmem (-CaptureMemory) -> Volatility/MemProcFS
       * manifest.json with provenance + SHA256 of every collected file
 
     Locked files are copied from a VSS snapshot (created at runtime), with an
     esentutl /y /vss fallback. Everything is zipped with ZIP64 support.
+
+.PARAMETER CaptureMemory
+    Opt-in switch. Memory is NOT acquired by default; pass -CaptureMemory to run
+    WinPmem before artifact collection. Requires elevation and winpmem*.exe
+    (next to the script, in OutputRoot, on PATH, or via -WinPmemPath).
+
+.PARAMETER WinPmemPath
+    Explicit path to the winpmem executable. Only used with -CaptureMemory.
+
+.EXAMPLE
+    .\HarkinsCollectorV3.ps1
+    Standard triage collection (no memory image).
+
+.EXAMPLE
+    .\HarkinsCollectorV3.ps1 -CaptureMemory
+    Full collection including a physical RAM image via WinPmem.
+
+.EXAMPLE
+    .\HarkinsCollectorV3.ps1 -CaptureMemory -WinPmemPath D:\Tools\winpmem_mini_x64_rc2.exe
+    Full collection using a specific WinPmem binary.
 
 .NOTES
     Run elevated for full collection.
@@ -25,7 +52,9 @@ param(
     [switch]$NoZip,
     [switch]$SkipEventLogs,          # debug/testing: skip EVTX export
     [switch]$SkipRawArtifacts,       # debug/testing: skip raw file collection
-    [long]$MaxUsnJrnlBytes = 2GB     # cap for sparse $UsnJrnl:$J tail copy
+    [long]$MaxUsnJrnlBytes = 2GB,    # cap for sparse $UsnJrnl:$J tail copy
+    [switch]$CaptureMemory,          # acquire physical RAM with WinPmem (-> Volatility)
+    [string]$WinPmemPath             # explicit path to winpmem*.exe (else auto-detect next to script)
 )
 
 # -------------------------------------------------------
@@ -715,6 +744,59 @@ function Copy-ArtifactGlob {
 }
 
 # -------------------------------------------------------
+# MEMORY ACQUISITION (WinPmem) - most volatile, captured first
+# -> analyze with Volatility 3 / MemProcFS
+# -------------------------------------------------------
+if ($CaptureMemory) {
+    Write-Log "`n[*] Memory acquisition (WinPmem)..." "Cyan"
+    if (-not $IsAdmin) {
+        Write-Log "  [-] Skipped: memory acquisition requires elevation" "Red"
+        Add-ManifestEntry -Artifact "MemoryImage" -Source "PhysicalMemory" -Destination $null -Method "winpmem" `
+            -Status "failed" -Error "Not elevated"
+    } else {
+        $pmem = $null
+        if ($WinPmemPath -and (Test-Path -LiteralPath $WinPmemPath)) {
+            $pmem = $WinPmemPath
+        } else {
+            # Auto-detect next to the script, then in OutputRoot, then on PATH
+            $searchDirs = @($PSScriptRoot, $OutputRoot) | Where-Object { $_ }
+            foreach ($d in $searchDirs) {
+                $hit = Get-ChildItem -Path $d -Filter "winpmem*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hit) { $pmem = $hit.FullName; break }
+            }
+            if (-not $pmem) { $pmem = (Get-Command "winpmem_mini_x64_rc2.exe","winpmem.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+        }
+        if ($pmem) {
+            $MemFolder = Join-Path $BaseFolder "Memory"
+            if (!(Test-Path $MemFolder)) { New-Item -ItemType Directory -Path $MemFolder -Force | Out-Null }
+            $memFile = Join-Path $MemFolder "$ComputerName.raw"
+            try {
+                Write-Log "  [*] Acquiring physical memory with $pmem (this can take several minutes)..." "Cyan"
+                $proc = Start-Process -FilePath $pmem -ArgumentList "`"$memFile`"" -NoNewWindow -Wait -PassThru
+                if ($proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $memFile) -and (Get-Item -LiteralPath $memFile).Length -gt 0) {
+                    $memSize = (Get-Item -LiteralPath $memFile).Length
+                    Write-Log "  [+] Memory image: $memFile ($([math]::Round($memSize/1GB,2)) GB)" "Green"
+                    Add-ManifestEntry -Artifact "MemoryImage" -Source "PhysicalMemory" -Destination $memFile.Substring($BaseFolder.Length + 1) `
+                        -Method "winpmem" -Status "collected" -Size $memSize -SHA256 (Get-FileHashSafe $memFile)
+                } else {
+                    Write-Log "  [-] WinPmem failed (ExitCode=$($proc.ExitCode))" "Red"
+                    Add-ManifestEntry -Artifact "MemoryImage" -Source "PhysicalMemory" -Destination $null -Method "winpmem" `
+                        -Status "failed" -Error "WinPmem exit code $($proc.ExitCode)"
+                }
+            } catch {
+                Write-Log "  [-] WinPmem error: $_" "Red"
+                Add-ManifestEntry -Artifact "MemoryImage" -Source "PhysicalMemory" -Destination $null -Method "winpmem" `
+                    -Status "failed" -Error $_.Exception.Message
+            }
+        } else {
+            Write-Log "  [-] winpmem executable not found (place winpmem*.exe next to the script or pass -WinPmemPath)" "Red"
+            Add-ManifestEntry -Artifact "MemoryImage" -Source "PhysicalMemory" -Destination $null -Method "winpmem" `
+                -Status "failed" -Error "winpmem executable not found"
+        }
+    }
+}
+
+# -------------------------------------------------------
 # Enable logs that are disabled by default before export
 # -------------------------------------------------------
 Write-Log "`n[*] Enabling logs that may be disabled by default..." "Cyan"
@@ -751,7 +833,11 @@ $LogsToEnable = @(
     "Microsoft-Windows-DeviceSetupManager/Operational",
     "Microsoft-Windows-BitLocker/BitLocker Management",
     "Microsoft-Windows-BitLocker-DrivePreparationTool/Operational",
-    "Microsoft-Windows-Security-SPP/Operational"
+    "Microsoft-Windows-Security-SPP/Operational",
+    "OpenSSH/Operational",
+    "OpenSSH/Admin",
+    "Microsoft-Windows-TerminalServices-LocalSessionManager/Admin",
+    "Microsoft-Windows-VHDMP-Operational"
 )
 
 if (-not $SkipEventLogs) {
@@ -780,6 +866,7 @@ $LogsToCollect = @(
 
     # RDP - Full Coverage
     "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
+    "Microsoft-Windows-TerminalServices-LocalSessionManager/Admin"
     "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
     "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Admin"
     "Microsoft-Windows-TerminalServices-ClientActiveXCore/Microsoft-Windows-TerminalServices-RDPClient/Operational"
@@ -810,6 +897,10 @@ $LogsToCollect = @(
     "Microsoft-Windows-SMBServer/Security"
     "Microsoft-Windows-SMBServer/Admin"
 
+    # SSH (Win32-OpenSSH server/client)
+    "OpenSSH/Operational"
+    "OpenSSH/Admin"
+
     # Authentication & Credentials
     "Microsoft-Windows-Kerberos/Operational"
     "Microsoft-Windows-Kerberos-Key-Distribution-Center/Operational"
@@ -823,6 +914,10 @@ $LogsToCollect = @(
     "Microsoft-Windows-Windows Firewall With Advanced Security/FirewallDiagnostics"
     "Microsoft-Windows-DNS-Client/Operational"
     "Microsoft-Windows-TCPIP/Operational"
+    "Microsoft-Windows-WLAN-AutoConfig/Operational"
+    "Microsoft-Windows-NetworkProfile/Operational"
+    "Microsoft-Windows-Dhcp-Client/Admin"
+    "Microsoft-Windows-DhcpV6-Client/Admin"
 
     # Persistence
     "Microsoft-Windows-Bits-Client/Operational"
@@ -860,6 +955,19 @@ $LogsToCollect = @(
     "Microsoft-Windows-Kernel-General/Operational"
     "Microsoft-Windows-Kernel-Boot/Operational"
     "Microsoft-Windows-Kernel-PnP/Device Management"
+
+    # USB / removable media timeline
+    "Microsoft-Windows-Partition/Diagnostic"
+    "Microsoft-Windows-Storsvc/Diagnostic"
+    "Microsoft-Windows-Ntfs/Operational"
+    "Microsoft-Windows-VHDMP-Operational"
+
+    # System timeline context (boot/shutdown, policy, store apps)
+    "Microsoft-Windows-Diagnostics-Performance/Operational"
+    "Microsoft-Windows-GroupPolicy/Operational"
+    "Microsoft-Windows-AppXDeploymentServer/Operational"
+    "Microsoft-Windows-Winlogon/Operational"
+    "Setup"
 )
 
 function Export-LogSafely {
@@ -908,6 +1016,13 @@ if (-not $SkipRawArtifacts) {
                      "C:\Windows\appcompat\Programs\Amcache.hve.LOG2")) {
         Copy-ArtifactFile -SourcePath $f -ArtifactName "Amcache" | Out-Null
     }
+
+    # --- RecentFileCache.bcf (pre-Win8.1 Amcache predecessor, still present on upgraded hosts) ---
+    Copy-ArtifactFile -SourcePath "C:\Windows\appcompat\Programs\RecentFileCache.bcf" -ArtifactName "RecentFileCache" | Out-Null
+
+    # --- Program Compatibility Assistant (Win11 22H2+: plaintext execution log w/ timestamps) ---
+    Write-Log "[>] PCA execution evidence (PcaAppLaunchDic.txt etc.)" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\Windows\appcompat\pca\*" -ArtifactName "PCA" | Out-Null
 
     # --- System registry hives (-> RECmd / AppCompatCacheParser[SYSTEM=Shimcache]) ---
     Write-Log "[>] System registry hives (-> RECmd / AppCompatCacheParser)" "Yellow"
@@ -974,6 +1089,59 @@ if (-not $SkipRawArtifacts) {
     # --- SRUM (-> SrumECmd; needs SOFTWARE hive, collected above) ---
     Write-Log "[>] SRUM (-> SrumECmd)" "Yellow"
     Copy-ArtifactFile -SourcePath "C:\Windows\System32\sru\SRUDB.dat" -ArtifactName "SRUM" | Out-Null
+
+    # --- User Access Logging / SUM (server OS: per-user/per-IP service access history, up to ~3 yrs -> SumECmd) ---
+    Write-Log "[>] User Access Logging (SUM -> SumECmd)" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\Windows\System32\LogFiles\Sum\*.mdb" -ArtifactName "UAL-SUM" | Out-Null
+
+    # --- WMI repository (persistence: filters/consumers survive in OBJECTS.DATA -> PyWMIPersistenceFinder/flare-wmi) ---
+    Write-Log "[>] WMI repository" "Yellow"
+    foreach ($f in @("C:\Windows\System32\wbem\Repository\OBJECTS.DATA",
+                     "C:\Windows\System32\wbem\Repository\INDEX.BTR",
+                     "C:\Windows\System32\wbem\Repository\MAPPING1.MAP",
+                     "C:\Windows\System32\wbem\Repository\MAPPING2.MAP",
+                     "C:\Windows\System32\wbem\Repository\MAPPING3.MAP")) {
+        Copy-ArtifactFile -SourcePath $f -ArtifactName "WMIRepository" | Out-Null
+    }
+
+    # --- SSH server/system-level artifacts (Win32-OpenSSH) ---
+    Write-Log "[>] SSH artifacts (ProgramData\ssh)" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\ssh\sshd_config" -ArtifactName "SSH-sshd_config" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\ssh\administrators_authorized_keys" -ArtifactName "SSH-AdminAuthorizedKeys" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\ssh\logs\*" -ArtifactName "SSH-Logs" | Out-Null
+
+    # --- Remote access tool logs (common C2/initial-access tooling) ---
+    Write-Log "[>] Remote access tool logs (AnyDesk/TeamViewer/ScreenConnect/RustDesk/Splashtop)" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\AnyDesk\*.trace" -ArtifactName "AnyDesk-Trace" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\AnyDesk\connection_trace.txt" -ArtifactName "AnyDesk-Connections" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\Program Files*\TeamViewer\Connections_incoming.txt" -ArtifactName "TeamViewer-Incoming" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\Program Files*\TeamViewer\TeamViewer*_Logfile*.log" -ArtifactName "TeamViewer-Log" | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\ScreenConnect Client*\*" -ArtifactName "ScreenConnect" -Recurse -MaxFiles 200 | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\Windows\Temp\ScreenConnect\*" -ArtifactName "ScreenConnect-Temp" -Recurse -MaxFiles 200 | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\RustDesk\*" -ArtifactName "RustDesk" -Recurse -MaxFiles 200 | Out-Null
+    Copy-ArtifactGlob -PathGlob "C:\Program Files*\Splashtop\*\log\*" -ArtifactName "Splashtop-Log" -MaxFiles 200 | Out-Null
+
+    # --- IIS / web server logs (webshell + exploitation timeline) ---
+    Write-Log "[>] IIS logs" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\inetpub\logs\LogFiles\*\*.log" -ArtifactName "IIS-Logs" -MaxFiles 500 | Out-Null
+
+    # --- CryptnetUrlCache (certificate/URL fetch evidence of downloads, incl. per-service) ---
+    Write-Log "[>] CryptnetUrlCache" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\Windows\System32\config\systemprofile\AppData\LocalLow\Microsoft\CryptnetUrlCache\*" -ArtifactName "CryptnetUrlCache-System" -Recurse | Out-Null
+
+    # --- Defender quarantine (recover detected payloads -> defender-dump) ---
+    Write-Log "[>] Defender quarantine" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\Microsoft\Windows Defender\Quarantine\*" -ArtifactName "DefenderQuarantine" -Recurse -MaxFiles 500 | Out-Null
+
+    # --- All-users startup folder + hosts/lmhosts ---
+    Write-Log "[>] Startup folders / hosts file" "Yellow"
+    Copy-ArtifactGlob -PathGlob "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\*" -ArtifactName "StartupFolder-AllUsers" | Out-Null
+    Copy-ArtifactFile -SourcePath "C:\Windows\System32\drivers\etc\hosts" -ArtifactName "HostsFile" | Out-Null
+
+    # --- Windows Search index (file/content existence timeline -> SIDR / sidr.exe) ---
+    Write-Log "[>] Windows Search index (Windows.edb/Windows.db)" "Yellow"
+    Copy-ArtifactFile -SourcePath "C:\ProgramData\Microsoft\Search\Data\Applications\Windows\Windows.edb" -ArtifactName "SearchIndex" | Out-Null
+    Copy-ArtifactFile -SourcePath "C:\ProgramData\Microsoft\Search\Data\Applications\Windows\Windows.db" -ArtifactName "SearchIndex" | Out-Null
 
     # --- Scheduled Task XMLs (raw) ---
     Write-Log "[>] Scheduled Task XML definitions" "Yellow"
@@ -1043,6 +1211,37 @@ if (-not $SkipRawArtifacts) {
         # PSReadLine console history
         Copy-ArtifactFile -SourcePath "$up\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt" -ArtifactName "PSReadLine-$un" | Out-Null
 
+        # SSH client/server per-user artifacts (outbound targets, authorized access)
+        Copy-ArtifactGlob -PathGlob "$up\.ssh\known_hosts" -ArtifactName "SSH-KnownHosts-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\.ssh\authorized_keys" -ArtifactName "SSH-AuthorizedKeys-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\.ssh\config" -ArtifactName "SSH-Config-$un" | Out-Null
+        # Other shell histories (WSL/Git Bash/cygwin)
+        Copy-ArtifactFile -SourcePath "$up\.bash_history" -ArtifactName "BashHistory-$un" | Out-Null
+
+        # Per-user startup folder (persistence)
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\*" -ArtifactName "StartupFolder-$un" | Out-Null
+
+        # PowerShell profiles (persistence)
+        Copy-ArtifactGlob -PathGlob "$up\Documents\WindowsPowerShell\*.ps1" -ArtifactName "PSProfile-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\Documents\PowerShell\*.ps1" -ArtifactName "PSProfile-$un" | Out-Null
+
+        # Per-user AnyDesk / TeamViewer traces
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\AnyDesk\*.trace" -ArtifactName "AnyDesk-User-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\AnyDesk\connection_trace.txt" -ArtifactName "AnyDesk-User-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\TeamViewer\Connections.txt" -ArtifactName "TeamViewer-Outgoing-$un" | Out-Null
+
+        # CryptnetUrlCache (download evidence, per user)
+        Copy-ArtifactGlob -PathGlob "$up\AppData\LocalLow\Microsoft\CryptnetUrlCache\MetaData\*" -ArtifactName "CryptnetUrlCache-$un" | Out-Null
+
+        # Office recent files MRU (file access timeline; registry MRU is in NTUSER.DAT)
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\Microsoft\Office\Recent\*" -ArtifactName "OfficeRecent-$un" | Out-Null
+
+        # Sticky notes / notepad tabstate (Win11: unsaved notepad content)
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Local\Packages\Microsoft.WindowsNotepad_*\LocalState\TabState\*" -ArtifactName "NotepadTabState-$un" | Out-Null
+
+        # WER per-user crash reports
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Local\Microsoft\Windows\WER\ReportQueue\*" -ArtifactName "WER-User-$un" -Recurse -MaxFiles 200 | Out-Null
+
         # RDP bitmap cache (-> BMC-Tools)
         Copy-ArtifactGlob -PathGlob "$up\AppData\Local\Microsoft\Terminal Server Client\Cache\*" -ArtifactName "RDPBitmapCache-$un" | Out-Null
 
@@ -1051,6 +1250,8 @@ if (-not $SkipRawArtifacts) {
         Copy-ArtifactGlob -PathGlob "$up\AppData\Local\Microsoft\Edge\User Data\*\History" -ArtifactName "EdgeHistory-$un" | Out-Null
         Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\Mozilla\Firefox\Profiles\*\places.sqlite" -ArtifactName "FirefoxPlaces-$un" | Out-Null
         Copy-ArtifactGlob -PathGlob "$up\AppData\Local\Google\Chrome\User Data\*\Web Data" -ArtifactName "ChromeWebData-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Local\BraveSoftware\Brave-Browser\User Data\*\History" -ArtifactName "BraveHistory-$un" | Out-Null
+        Copy-ArtifactGlob -PathGlob "$up\AppData\Roaming\Opera Software\Opera*Stable\History" -ArtifactName "OperaHistory-$un" | Out-Null
     }
 }
 
@@ -1209,6 +1410,26 @@ Export-Live -Name "LogonEvents" -Collector {
     }
 }
 
+Export-Live -Name "KeySecurityEvents" -Collector {
+    # High-signal timeline events: log clearing, account manipulation, task creation, service installs
+    $events = @()
+    try {
+        $events += Get-WinEvent -FilterHashtable @{ LogName = 'Security'; ID = 1102,4698,4699,4702,4720,4722,4724,4726,4732,4733,4756,4688 } -MaxEvents 20000 -ErrorAction Stop
+    } catch {}
+    try {
+        $events += Get-WinEvent -FilterHashtable @{ LogName = 'System'; ID = 7045,7040,104,6005,6006,1074 } -MaxEvents 10000 -ErrorAction Stop
+    } catch {}
+    $events | ForEach-Object {
+        [PSCustomObject]@{
+            TimeCreated = $_.TimeCreated.ToString("o")
+            LogName     = $_.LogName
+            EventID     = $_.Id
+            Provider    = $_.ProviderName
+            Message     = ($_.Message -replace "`r`n", " | ")
+        }
+    } | Sort-Object TimeCreated -Descending
+}
+
 Export-Live -Name "DefenderStatus" -Format "json" -Collector {
     [PSCustomObject]@{
         Status     = $(try { Get-MpComputerStatus -ErrorAction Stop | Select-Object AMServiceEnabled, AntispywareEnabled, AntivirusEnabled, RealTimeProtectionEnabled, IoavProtectionEnabled, AntivirusSignatureLastUpdated, QuickScanStartTime } catch { $null })
@@ -1258,11 +1479,28 @@ Export-Live -Name "RegistryRunKeys" -Format "json" -Collector {
     $RunKeys = @(
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run",
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnceEx",
         "HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
+        "HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce",
         "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
-        "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+        "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+        # Additional persistence / MITRE T1547, T1546 locations
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+        "HKLM:\System\CurrentControlSet\Control\Session Manager",                      # BootExecute
+        "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Windows",                  # AppInit_DLLs
+        "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\SilentProcessExit",
+        "HKLM:\System\CurrentControlSet\Control\Lsa",                                  # auth/notification packages
+        "HKLM:\System\CurrentControlSet\Control\Lsa\OSConfig",
+        "HKLM:\Software\Microsoft\Netsh",                                              # netsh helper DLLs
+        "HKLM:\Software\Classes\exefile\shell\open\command",                           # exe hijack
+        "HKLM:\Software\Microsoft\Windows NT\CurrentVersion\Accessibility\ATs",        # accessibility backdoors
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\SharedTaskScheduler",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\ShellServiceObjectDelayLoad",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunServices",
+        "HKCU:\Environment"                                                            # UserInitMprLogonScript
     )
     $out = @{}
     foreach ($key in $RunKeys) {
@@ -1303,6 +1541,157 @@ Export-Live -Name "TimezoneInfo" -Format "json" -Collector {
     }
 }
 
+Export-Live -Name "BAMExecutionHistory" -Collector {
+    # Background Activity Moderator: per-SID executable run times (survives reboots; goes back ~7 days per entry
+    # but historical entries persist until overwritten) - key execution-timeline artifact
+    $results = foreach ($root in @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings",
+                                   "HKLM:\SYSTEM\CurrentControlSet\Services\bam\UserSettings",
+                                   "HKLM:\SYSTEM\CurrentControlSet\Services\dam\State\UserSettings",
+                                   "HKLM:\SYSTEM\CurrentControlSet\Services\dam\UserSettings")) {
+        if (-not (Test-Path $root)) { continue }
+        foreach ($sidKey in (Get-ChildItem $root -ErrorAction SilentlyContinue)) {
+            $sid = $sidKey.PSChildName
+            $user = try { ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount]).Value } catch { $null }
+            $props = Get-ItemProperty $sidKey.PSPath -ErrorAction SilentlyContinue
+            foreach ($p in $props.PSObject.Properties) {
+                if ($p.Name -like "PS*" -or $p.Name -in @("Version","SequenceNumber")) { continue }
+                if ($p.Value -is [byte[]] -and $p.Value.Length -ge 8) {
+                    $ft = [BitConverter]::ToInt64($p.Value, 0)
+                    $time = try { [DateTime]::FromFileTimeUtc($ft).ToString("o") } catch { $null }
+                    [PSCustomObject]@{
+                        Service       = ($root -split '\\')[4]
+                        SID           = $sid
+                        User          = $user
+                        Executable    = $p.Name
+                        LastExecUtc   = $time
+                    }
+                }
+            }
+        }
+    }
+    $results | Sort-Object LastExecUtc -Descending
+}
+
+Export-Live -Name "USBDeviceHistory" -Format "json" -Collector {
+    # Registry-based USB/removable device timeline (full install history incl. first/last connect via properties)
+    $usbstor = foreach ($dev in (Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR" -ErrorAction SilentlyContinue)) {
+        foreach ($inst in (Get-ChildItem $dev.PSPath -ErrorAction SilentlyContinue)) {
+            $p = Get-ItemProperty $inst.PSPath -ErrorAction SilentlyContinue
+            # Device property keys: 0064=first install, 0066=last connected, 0067=last removed
+            $tsKeys = @{}
+            foreach ($prop in @(@{Id="0064";Name="FirstInstall"}, @{Id="0066";Name="LastConnected"}, @{Id="0067";Name="LastRemoved"})) {
+                $tsPath = Join-Path $inst.PSPath "Properties\{83da6326-97a6-4088-9453-a1923f573b29}\$($prop.Id)"
+                $v = (Get-ItemProperty $tsPath -Name "(default)" -ErrorAction SilentlyContinue)."(default)"
+                if ($v -is [byte[]] -and $v.Length -ge 8) {
+                    $tsKeys[$prop.Name] = [DateTime]::FromFileTimeUtc([BitConverter]::ToInt64($v,0)).ToString("o")
+                }
+            }
+            [PSCustomObject]@{
+                Device        = $dev.PSChildName
+                SerialNumber  = $inst.PSChildName
+                FriendlyName  = $p.FriendlyName
+                FirstInstall  = $tsKeys["FirstInstall"]
+                LastConnected = $tsKeys["LastConnected"]
+                LastRemoved   = $tsKeys["LastRemoved"]
+            }
+        }
+    }
+    [PSCustomObject]@{
+        USBSTOR        = @($usbstor)
+        MountedDevices = @((Get-Item "HKLM:\SYSTEM\MountedDevices" -ErrorAction SilentlyContinue).Property)
+        WPDDevices     = @(Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows Portable Devices\Devices" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName)
+    }
+}
+
+Export-Live -Name "RDPOutboundHistory" -Format "json" -Collector {
+    # Outbound RDP targets (mstsc MRU + per-server UsernameHint) for every loaded user hive
+    $results = @{}
+    foreach ($sid in (Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-' -and $_.PSChildName -notmatch '_Classes$' })) {
+        $user = try { ([System.Security.Principal.SecurityIdentifier]$sid.PSChildName).Translate([System.Security.Principal.NTAccount]).Value } catch { $sid.PSChildName }
+        $base = "Registry::HKEY_USERS\$($sid.PSChildName)\Software\Microsoft\Terminal Server Client"
+        $servers = foreach ($s in (Get-ChildItem "$base\Servers" -ErrorAction SilentlyContinue)) {
+            [PSCustomObject]@{ Server = $s.PSChildName; UsernameHint = (Get-ItemProperty $s.PSPath -ErrorAction SilentlyContinue).UsernameHint }
+        }
+        $mru = Get-ItemProperty "$base\Default" -ErrorAction SilentlyContinue |
+            Select-Object -Property * -ExcludeProperty PS* | ForEach-Object { $_.PSObject.Properties | ForEach-Object { $_.Value } }
+        if ($servers -or $mru) {
+            $results[$user] = [PSCustomObject]@{ Servers = @($servers); MRU = @($mru) }
+        }
+    }
+    [PSCustomObject]$results
+}
+
+Export-Live -Name "NetworkConnectionHistory" -Format "json" -Collector {
+    # Every network/Wi-Fi profile the host ever joined, with first/last connected timestamps
+    $profiles = foreach ($k in (Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles" -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+        $parseDate = {
+            param($bytes)
+            if ($bytes -is [byte[]] -and $bytes.Length -ge 16) {
+                try { (Get-Date -Year ([BitConverter]::ToUInt16($bytes,0)) -Month ([BitConverter]::ToUInt16($bytes,2)) `
+                        -Day ([BitConverter]::ToUInt16($bytes,6)) -Hour ([BitConverter]::ToUInt16($bytes,8)) `
+                        -Minute ([BitConverter]::ToUInt16($bytes,10)) -Second ([BitConverter]::ToUInt16($bytes,12))).ToString("s") } catch { $null }
+            }
+        }
+        [PSCustomObject]@{
+            ProfileGuid   = $k.PSChildName
+            ProfileName   = $p.ProfileName
+            Description   = $p.Description
+            Managed       = $p.Managed
+            DateCreated   = & $parseDate $p.DateCreated
+            DateLastConnected = & $parseDate $p.DateLastConnected
+        }
+    }
+    [PSCustomObject]@{
+        Profiles     = @($profiles)
+        WlanProfiles = @(try { (netsh wlan show profiles) -join "`n" } catch { $null })
+    }
+}
+
+Export-Live -Name "SSHStatus" -Format "json" -Collector {
+    [PSCustomObject]@{
+        SshdService    = $(try { Get-Service sshd -ErrorAction Stop | Select-Object Name, Status, StartType } catch { $null })
+        SshAgent       = $(try { Get-Service ssh-agent -ErrorAction Stop | Select-Object Name, Status, StartType } catch { $null })
+        DefaultShell   = (Get-ItemProperty "HKLM:\SOFTWARE\OpenSSH" -ErrorAction SilentlyContinue).DefaultShell
+        SshListening   = @(Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess)
+    }
+}
+
+Export-Live -Name "ShadowCopies" -Collector {
+    # Attacker deletion of VSS snapshots (ransomware) is itself an indicator; inventory what exists
+    Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue |
+        Select-Object ID, InstallDate, VolumeName, DeviceObject, Persistent, ClientAccessible
+}
+
+Export-Live -Name "NamedPipes" -Collector {
+    # C2 frameworks (Cobalt Strike etc.) use well-known named pipes
+    [System.IO.Directory]::GetFiles("\\.\pipe\") | ForEach-Object { [PSCustomObject]@{ Pipe = $_ } }
+}
+
+Export-Live -Name "InstalledHotfixes" -Collector {
+    Get-HotFix -ErrorAction SilentlyContinue | Select-Object HotFixID, Description, InstalledBy, InstalledOn
+}
+
+Export-Live -Name "AppXPackages" -Collector {
+    # Store-app installs (incl. sideloaded packages used for persistence)
+    try { Get-AppxPackage -AllUsers -ErrorAction Stop | Select-Object Name, PackageFullName, InstallLocation, SignatureKind, Status } catch {
+        Get-AppxPackage -ErrorAction SilentlyContinue | Select-Object Name, PackageFullName, InstallLocation, SignatureKind, Status
+    }
+}
+
+Export-Live -Name "CertificatesRootStore" -Collector {
+    # Rogue root CA = TLS interception / defense evasion
+    Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
+        Select-Object Subject, Issuer, Thumbprint, NotBefore, NotAfter
+}
+
+Export-Live -Name "PrefetchListing" -Collector {
+    # Quick triage view (raw .pf files also collected for PECmd)
+    Get-ChildItem "C:\Windows\Prefetch\*.pf" -ErrorAction SilentlyContinue |
+        Select-Object Name, CreationTimeUtc, LastWriteTimeUtc, Length |
+        Sort-Object LastWriteTimeUtc -Descending
+}
+
 # -------------------------------------------------------
 # Manifest + collection summary
 # -------------------------------------------------------
@@ -1332,19 +1721,26 @@ $ManifestDoc = [PSCustomObject]@{
         "EventLogs\*.evtx"                                     = "EvtxECmd"
         "C\Windows\Prefetch\*.pf"                              = "PECmd"
         "C\Windows\appcompat\Programs\Amcache.hve"             = "AmcacheParser"
-        "C\Windows\System32\config\SYSTEM"                     = "AppCompatCacheParser (Shimcache), RECmd"
+        "C\Windows\appcompat\Programs\RecentFileCache.bcf"     = "RecentFileCacheParser"
+        "C\Windows\appcompat\pca\*"                            = "PCA (plaintext, Win11 22H2+)"
+        "C\Windows\System32\config\SYSTEM"                     = "AppCompatCacheParser (Shimcache), RECmd (incl. BAM/DAM)"
         "C\Windows\System32\config\{SAM,SECURITY,SOFTWARE,DEFAULT}" = "RECmd"
-        "C\Users\*\NTUSER.DAT"                                 = "RECmd"
+        "C\Users\*\NTUSER.DAT"                                 = "RECmd (UserAssist, RunMRU, TypedPaths, RDP MRU...)"
         "C\Users\*\AppData\Local\Microsoft\Windows\UsrClass.dat" = "SBECmd (Shellbags), RECmd"
         "C\`$MFT, C\`$LogFile, C\`$Extend\`$UsnJrnl_`$J"       = "MFTECmd"
         "C\Windows\System32\sru\SRUDB.dat"                     = "SrumECmd"
+        "C\Windows\System32\LogFiles\Sum\*.mdb"                = "SumECmd (UAL)"
         "C\Users\*\...\AutomaticDestinations"                  = "JLECmd"
         "C\Users\*\...\Recent\*.lnk"                           = "LECmd"
         "C\Users\*\...\ActivitiesCache.db"                     = "WxTCmd"
         "C\`$Recycle.Bin\*\`$I*"                               = "RBCmd"
-        "C\Users\*\...\Chrome|Edge History, places.sqlite"     = "SQLECmd"
+        "C\Users\*\...\Chrome|Edge|Brave|Opera History, places.sqlite" = "SQLECmd"
         "C\Users\*\...\Terminal Server Client\Cache"           = "BMC-Tools"
         "C\ProgramData\Microsoft\Network\Downloader\qmgr.db"   = "BitsParser"
+        "C\Windows\System32\wbem\Repository\OBJECTS.DATA"      = "PyWMIPersistenceFinder / flare-wmi"
+        "C\ProgramData\Microsoft\Search\...\Windows.edb|db"    = "SIDR (Search Index DB Reporter)"
+        "C\ProgramData\Microsoft\Windows Defender\Quarantine"  = "defender-dump"
+        "Memory\<host>.raw"                                    = "Volatility 3 / MemProcFS"
     }
     Artifacts       = $Script:Manifest
 }
@@ -1366,10 +1762,11 @@ TimeZone        : $((Get-TimeZone).Id) (UTC$((Get-TimeZone).BaseUtcOffset))
 Results: $($collected.Count) collected / $($failed.Count) failed / $($notFound.Count) not found
 
 Layout:
+  Memory\           Physical RAM image (-CaptureMemory) -> Volatility 3 / MemProcFS
   EventLogs\        EVTX exports                  -> EvtxECmd
   C\                Raw artifacts (original paths) -> PECmd, AmcacheParser, MFTECmd,
-                    RECmd, SBECmd, SrumECmd, JLECmd, LECmd, WxTCmd, RBCmd, SQLECmd
-  LiveResponse\     Volatile data (CSV/JSON)
+                    RECmd, SBECmd, SrumECmd, SumECmd, JLECmd, LECmd, WxTCmd, RBCmd, SQLECmd
+  LiveResponse\     Volatile data (CSV/JSON) incl. BAM/DAM, USB history, RDP MRU, SSH state
   manifest.json     Full provenance: artifact -> source -> SHA256 -> method -> status
   CollectorLog.txt  Collector execution log
 
